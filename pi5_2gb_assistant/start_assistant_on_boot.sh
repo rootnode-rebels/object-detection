@@ -24,8 +24,8 @@ for i in {1..15}; do
     sleep 1
 done
 
-# 3. Actively connect to HTWS006 Bluetooth earphones
-BT_MAC="54:1D:46:8B:E1:21"
+# 3. Actively connect to Bluetooth earphones
+BT_MAC="08:E4:DF:19:47:DC"
 echo "[BOOT] Connecting to Bluetooth headset ($BT_MAC)..."
 for i in {1..10}; do
     bluetoothctl connect "$BT_MAC" >/dev/null 2>&1
