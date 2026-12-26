@@ -105,6 +105,7 @@ class Pi5UltrasonicSonar:
         # Rolling median filter & spike-guard state
         self._window = deque(maxlen=max(3, int(window_size)))
         self._pending_jump = None
+        self._clear_streak = 0
         self._last_raw_m = None
         self._last_pulse_us = None
         self._last_status = "INIT"
@@ -296,8 +297,8 @@ class Pi5UltrasonicSonar:
         self._fire_trigger_pulse()
         t_trig_end = time.perf_counter_ns()
 
-        # Wait up to 42ms for echo (HC-SR04 max range pulse is ~23ms; open-space timeout pulse is ~38ms)
-        got_echo = self._done_event.wait(timeout=0.042)
+        # Wait up to 32ms for echo (HC-SR04 3m range pulse is ~17.4ms; tighter window rejects late room multi-bounce echoes)
+        got_echo = self._done_event.wait(timeout=0.032)
         t_done = time.perf_counter_ns()
 
         with self._irq_lock:
@@ -394,15 +395,17 @@ class Pi5UltrasonicSonar:
             dist, pulse_us = self._ping_lgpio_irq()
             # If IRQ never received a single edge after 8 tries, test polling once:
             # only stay in polling if polling actually succeeds (avoids leaving IRQ mode when sensor is simply unplugged)
-            if dist is None and self._consecutive_irq_misses == 8:
+            if dist is None and self._consecutive_irq_misses >= 8:
                 self._switch_to_polling()
                 p_dist, p_us = self._ping_lgpio_poll()
                 if p_dist is not None:
+                    self._consecutive_irq_misses = 0
                     self._last_raw_m = p_dist
                     self._last_pulse_us = p_us
                     return p_dist, p_us
                 else:
-                    # Sensor is genuinely unplugged/silent -> restore IRQ mode cleanly
+                    # Sensor is genuinely unplugged/silent -> restore IRQ mode and reset counter so polling can be retried later
+                    self._consecutive_irq_misses = 0
                     self._restore_irq_mode()
             self._last_raw_m = dist
             self._last_pulse_us = pulse_us
@@ -441,18 +444,43 @@ class Pi5UltrasonicSonar:
     def read_filtered(self):
         """
         Performs one measurement and applies median + spike-guard filtering.
+        Prevents open-space timeouts (3.0m) from pulling real obstacle readings up toward ~2m,
+        and reacts immediately to close safety hazards (<0.60m).
         Returns filtered distance in meters (float), or None if no valid echo.
         """
         raw_m, _ = self.ping_once()
         if raw_m is None:
             return None
 
-        # Single-ping spike guard: reject sudden >0.80m jumps unless confirmed by 2 consecutive pings
+        # Handle clear/open-space readings separately so they don't bias obstacle median toward 2-3m
+        if self._last_status == "CLEAR_OPEN" or raw_m >= self.max_distance:
+            self._clear_streak += 1
+            if self._clear_streak >= 2:
+                self._window.clear()
+                self._pending_jump = None
+                return round(float(self.max_distance), 2)
+            if self._window:
+                return round(float(statistics.median(self._window)), 2)
+            return round(float(self.max_distance), 2)
+
+        self._clear_streak = 0
+
+        # Safety-first: if a sudden very close obstacle (<0.60m) appears, respond quickly
+        if raw_m < 0.60 and len(self._window) >= 1 and statistics.median(self._window) > 1.0:
+            if self._pending_jump is not None and abs(raw_m - self._pending_jump) <= 0.25:
+                self._window.clear()
+                self._window.append(self._pending_jump)
+                self._window.append(raw_m)
+                self._pending_jump = None
+                return round(float(statistics.median(self._window)), 2)
+            self._pending_jump = raw_m
+            return round(float(statistics.median(self._window)), 2)
+
+        # Single-ping spike guard: reject sudden >0.50m jumps unless confirmed by 2 consecutive pings
         if len(self._window) >= 3:
             current_med = statistics.median(self._window)
-            if abs(raw_m - current_med) > 0.80:
-                if self._pending_jump is None or abs(raw_m - self._pending_jump) > 0.35:
-                    # First anomalous spike -> hold previous median until confirmed
+            if abs(raw_m - current_med) > 0.50:
+                if self._pending_jump is None or abs(raw_m - self._pending_jump) > 0.30:
                     self._pending_jump = raw_m
                     return round(float(current_med), 2)
                 else:
