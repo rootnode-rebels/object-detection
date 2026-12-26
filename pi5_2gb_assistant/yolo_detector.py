@@ -353,11 +353,8 @@ class ApproachTracker:
                 }
                 det["track_id"] = tid
                 det["hits"] = 1
-                is_vert_edge = det.get("row") in ("top", "bottom")
-                det["is_confirmed"] = bool(
-                    (distance_meters is not None and 0.0 < distance_meters < 1.0)
-                    or (is_vert_edge and det.get("confidence", 0.0) >= 0.45)
-                )
+                # Require multi-frame confirmation (hits >= 2) to prevent announcing single-frame false positives
+                det["is_confirmed"] = bool(distance_meters is not None and 0.0 < distance_meters < 1.0)
                 det["is_approaching"] = False
                 det["approach_speed"] = None
                 det["growth_rate"] = 0.0
