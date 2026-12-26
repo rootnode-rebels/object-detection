@@ -199,13 +199,13 @@ def _sonar_worker():
                 sonar_connected = True
                 last_valid_time = time.time()
 
-            # Disconnection check: 2.0s without valid echo -> mark disconnected
-            if last_valid_time == 0.0 or (time.time() - last_valid_time) > 2.0:
+            # Disconnection check: 1.0s without valid echo -> mark disconnected so stale distance is cleared promptly
+            if last_valid_time == 0.0 or (time.time() - last_valid_time) > 1.0:
                 sonar_reading = None
                 sonar_connected = False
 
         except Exception:
-            if last_valid_time == 0.0 or (time.time() - last_valid_time) > 2.0:
+            if last_valid_time == 0.0 or (time.time() - last_valid_time) > 1.0:
                 sonar_reading = None
                 sonar_connected = False
 
@@ -253,7 +253,7 @@ def init_sensors(trigger_pin=23, echo_pin=24, button_pin=17, buzzer_pin=27, enab
                     echo_pin=PIN_ECHO,
                     max_distance=3.0,
                     temp_c=25.0,
-                    window_size=5,
+                    window_size=3,
                     ping_interval=0.07,
                 )
                 backend_info = f"{candidate_sensor.backend} on {candidate_sensor.chip_info}"
@@ -372,7 +372,7 @@ class SpeechCoordinator:
        - macOS: say -r 135.
     4. Force/Interruption support: tactile push button halts current non-urgent speech immediately.
     """
-    def __init__(self, voice_speed=170):
+    def __init__(self, voice_speed=125):
         self.lock = threading.Lock()
         self.current_process = None
         self.is_speaking_flag = False
@@ -474,9 +474,9 @@ class SpeechCoordinator:
             import win32com.client
             voice = win32com.client.Dispatch("SAPI.SpVoice")
             self._sapi_voice = voice
-            # Set rate to 0 for natural, crisp 1.0x human speaking tempo
+            # Set rate to -2 for calm, clear human speaking tempo
             try:
-                voice.Rate = 0
+                voice.Rate = -2
                 voice.Volume = 100
             except Exception:
                 pass
@@ -486,9 +486,9 @@ class SpeechCoordinator:
         except Exception:
             pass
 
-        # Fallback to PowerShell System.Speech with rate 0 (1.0x normal)
+        # Fallback to PowerShell System.Speech with rate -2 (calm, clear)
         try:
-            ps_cmd = f'Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 0; $s.Speak("{sanitized}");'
+            ps_cmd = f'Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = -2; $s.Speak("{sanitized}");'
             proc = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             with self.lock:
                 self.current_process = proc
@@ -508,7 +508,7 @@ class SpeechCoordinator:
            - aplay  : Direct ALSA with explicit 22050Hz sample rate and 200ms buffer (-B 200000)
         3. Single player process tracking enables instant, clean interruption with zero orphaned audio processes.
         """
-        spd = getattr(self, 'voice_speed', 170)
+        spd = getattr(self, 'voice_speed', 125)
         escaped_text = clean_text.replace("'", "").replace('"', '').replace(';', '').replace('&', '').strip()
         if not escaped_text:
             return
@@ -518,8 +518,8 @@ class SpeechCoordinator:
 
         for engine in ['espeak-ng', 'espeak']:
             try:
-                # Step 1: Render complete WAV into RAM disk in ~5ms
-                gen_cmd = [engine, '-ven-us', f'-s{spd}', '-p50', '-a100', '-w', wav_path, escaped_text]
+                # Step 1: Render complete WAV into RAM disk in ~5ms with calm pacing & clear word gap (-g 8)
+                gen_cmd = [engine, '-ven-us', f'-s{spd}', '-g', '8', '-p48', '-a100', '-w', wav_path, escaped_text]
                 ret = subprocess.run(gen_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0)
                 if ret.returncode != 0 or not os.path.exists(wav_path):
                     continue
@@ -567,7 +567,7 @@ class SpeechCoordinator:
             # Step 3: Direct engine fallback
             try:
                 proc = subprocess.Popen(
-                    [engine, '-ven-us', f'-s{spd}', '-p50', '-a100', escaped_text],
+                    [engine, '-ven-us', f'-s{spd}', '-g', '8', '-p48', '-a100', escaped_text],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
@@ -585,7 +585,8 @@ class SpeechCoordinator:
 
     def _play_darwin(self, clean_text):
         try:
-            proc = subprocess.Popen(["say", "-r", "135", clean_text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            spd = str(getattr(self, 'voice_speed', 125))
+            proc = subprocess.Popen(["say", "-r", spd, clean_text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             with self.lock:
                 self.current_process = proc
             proc.wait(timeout=12.0)
@@ -854,7 +855,7 @@ class AssistiveAlertManager:
     6. Rapid Clear Path: Announces 'Path clear ahead' after 1.6s of confirmed open path.
     7. Instant On-Demand Query: Tactile button press triggers an immediate full scan at any time.
     """
-    def __init__(self, change_debounce=1.6, clear_delay=1.6, post_speech_cooldown=2.2, emergency_cooldown=1.5, track_ttl=6.0):
+    def __init__(self, change_debounce=1.6, clear_delay=1.6, post_speech_cooldown=1.2, emergency_cooldown=1.5, track_ttl=6.0):
         self.change_debounce = change_debounce
         self.clear_delay = clear_delay
         self.post_speech_cooldown = post_speech_cooldown
@@ -985,23 +986,58 @@ class AssistiveAlertManager:
                 return False, None, None
 
             # New obstacle detected or new state candidate:
+            # Announce ONE object at a time (highest priority first) so multiple simultaneous
+            # detections are spoken clearly one after another instead of crammed into one sentence.
             if candidate_key != self.candidate_sig:
                 self.candidate_sig = candidate_key
                 self.candidate_first_seen = now
                 return False, None, None
             else:
-                # Candidate has been stable for change_debounce -> format fresh announcement with latest live distance
                 if now - self.candidate_first_seen >= self.change_debounce:
-                    fresh_text = format_spatial_announcement(detections, distance_meters=distance_meters)
-                    self.last_spoken_time = now
-                    self.last_spoken_sig = current_sig
-                    self.last_spoken_text = fresh_text
-                    self.candidate_sig = None
-                    for tid in current_track_ids:
-                        self.announced_tracks_seen[tid] = now
-                    obs_name = detections[0]['class'] if detections else "obstacle"
-                    obs_dir = detections[0].get('direction', 'ahead') if detections else "ahead"
-                    return True, fresh_text, f"New Obstacle Identified ({obs_name} {obs_dir})"
+                    if unannounced:
+                        def _obj_priority(d):
+                            score = 0
+                            z = d.get("zone", "middle-center")
+                            if "middle" in z and "center" in z:
+                                score += 60
+                            elif z in ("bottom-middle", "top-middle"):
+                                score += 50
+                            elif d.get("row") in ("bottom", "top"):
+                                score += 30
+                            else:
+                                score += 20
+                            score += d.get("confidence", 0.0) * 10.0
+                            return score
+
+                        unannounced.sort(key=_obj_priority, reverse=True)
+                        selected = unannounced[0]
+                        selected_tid = selected.get("track_id")
+                        # Only pass center sonar distance when the selected object is actually in the center column;
+                        # otherwise side objects would be masked by "an obstacle directly in front of you".
+                        selected_sonar = distance_meters if selected.get("col") == "middle" else None
+                        fresh_text = format_spatial_announcement([selected], distance_meters=selected_sonar)
+                        self.last_spoken_time = now
+                        self.last_spoken_text = fresh_text
+                        if selected_tid is not None:
+                            self.announced_tracks_seen[selected_tid] = now
+                        # If no more unannounced objects remain, record full scene signature
+                        if len(unannounced) == 1:
+                            self.last_spoken_sig = current_sig
+                            self.candidate_sig = None
+                        else:
+                            # Reset debounce timer briefly so the next object is spoken after post_speech_cooldown
+                            self.candidate_first_seen = now
+                        obs_name = selected['class']
+                        obs_dir = selected.get('direction', 'ahead')
+                        return True, fresh_text, f"New Obstacle Identified ({obs_name} {obs_dir})"
+                    else:
+                        # Pure sonar obstacle (no unannounced camera objects)
+                        fresh_text = format_spatial_announcement([], distance_meters=distance_meters)
+                        self.last_spoken_time = now
+                        self.last_spoken_sig = current_sig
+                        self.last_spoken_text = fresh_text
+                        self.candidate_sig = None
+                        return True, fresh_text, "Sonar Obstacle Ahead"
                 return False, None, None
 
         # 6. Path is clear (len(detections) == 0 AND distance >= 1.8m or disconnected)
@@ -1080,7 +1116,8 @@ def main():
     parser.add_argument("--model", type=str, default=None, help="Path to YOLOv8 ONNX model")
     parser.add_argument("--resolution", type=int, default=320, choices=[320, 640],
                         help="YOLO input resolution: 320 for high FPS (~15-20 FPS on Pi 5), 640 for max accuracy")
-    parser.add_argument("--conf", type=float, default=0.45, help="Confidence threshold (default: 0.45)")
+    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold (default: 0.35 for better overhead/ground detection)")
+    parser.add_argument("--voice-speed", type=int, default=125, help="TTS speaking speed in words per minute (default: 125)")
     parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0)")
     parser.add_argument("--headless", action="store_true", help="Run without graphical display window")
     parser.add_argument("--classes", type=str, default=None,
@@ -1093,6 +1130,9 @@ def main():
     parser.add_argument("--no-sonar", action="store_true", help="Disable ultrasonic sensor for pure high-speed camera mode")
     parser.add_argument("--no-telemetry", action="store_true", help="Disable live terminal image processing telemetry")
     args = parser.parse_args()
+
+    # Apply configured TTS voice speed before startup prompt
+    speech_coordinator.voice_speed = args.voice_speed
 
     # Immediate audio confirmation for visually impaired user: hardware is powering up
     speak("Starting smart vision assistant. Please wait.")
