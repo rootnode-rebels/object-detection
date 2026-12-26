@@ -95,17 +95,28 @@ class HardwareBuzzer:
                 print(f"[WARN] Could not claim buzzer on GPIO {self.pin}: {e}")
                 self.buzzer = None
 
-    def update(self, distance_meters, has_approaching=False):
-        """Dynamically adjusts buzzer pulsing based on physical sensor proximity."""
+    def update(self, distance_meters, has_approaching=False, visual_distance=None):
+        """
+        Dynamically adjusts buzzer pulsing based on proximity and approaching motion:
+        - CRITICAL (< 0.50m)              : Rapid urgent beep (70ms on, 70ms off)
+        - WARNING  (0.50m - 1.00m or approaching): Medium caution beep (140ms on, 220ms off)
+        - NEAR     (1.00m - 1.80m)        : Slow gentle beep (100ms on, 600ms off)
+        - SILENT   (>= 1.80m / clear)     : Off
+        """
         if not self.enabled:
             return
 
+        effective_dist = distance_meters
+        if effective_dist is None and has_approaching and visual_distance is not None:
+            effective_dist = visual_distance
+
         target_state = "SILENT"
-        if distance_meters is not None:
-            if 0.02 <= distance_meters < 0.50:
-                target_state = "CRITICAL"
-            elif 0.50 <= distance_meters < 1.00 or has_approaching:
-                target_state = "WARNING"
+        if effective_dist is not None and 0.02 <= effective_dist < 0.50:
+            target_state = "CRITICAL"
+        elif (effective_dist is not None and 0.50 <= effective_dist < 1.00) or has_approaching:
+            target_state = "WARNING"
+        elif effective_dist is not None and 1.00 <= effective_dist < 1.80:
+            target_state = "NEAR"
 
         if target_state == self.current_state:
             return
@@ -115,11 +126,14 @@ class HardwareBuzzer:
             if self.buzzer is not None:
                 try:
                     if target_state == "CRITICAL":
-                        # Rapid urgent beeps: 80ms on, 80ms off
-                        self.buzzer.beep(on_time=0.08, off_time=0.08, background=True)
+                        # Rapid urgent beeps: 70ms on, 70ms off
+                        self.buzzer.beep(on_time=0.07, off_time=0.07, background=True)
                     elif target_state == "WARNING":
-                        # Moderate warning beeps: 150ms on, 250ms off
-                        self.buzzer.beep(on_time=0.15, off_time=0.25, background=True)
+                        # Medium caution beeps: 140ms on, 220ms off
+                        self.buzzer.beep(on_time=0.14, off_time=0.22, background=True)
+                    elif target_state == "NEAR":
+                        # Slow approaching awareness beeps: 100ms on, 600ms off
+                        self.buzzer.beep(on_time=0.10, off_time=0.60, background=True)
                     else:
                         self.buzzer.off()
                 except Exception:
@@ -937,26 +951,57 @@ class AssistiveAlertManager:
 
         active_announced_tracks = set(self.announced_tracks_seen.keys())
 
-        # 1. Tactile Button Pressed -> Immediate manual surroundings scan (always allowed, preempts audio)
+        def _pick_single_object(objs):
+            """Selects ONLY the single highest-priority / closest object."""
+            if not objs:
+                return None
+
+            def _priority(d):
+                score = 0
+                z = d.get("zone", "middle-center")
+                if d.get("is_approaching"):
+                    score += 80
+                if "middle" in z and "center" in z:
+                    score += 60
+                elif z in ("bottom-middle", "top-middle"):
+                    score += 50
+                elif d.get("row") in ("bottom", "top"):
+                    score += 30
+                else:
+                    score += 20
+                vd = d.get("visual_distance")
+                if vd is not None:
+                    score += max(0.0, 10.0 - vd)
+                score += d.get("confidence", 0.0) * 10.0
+                return score
+
+            return max(objs, key=_priority)
+
+        # 1. Tactile Button Pressed -> Report ONLY the single closest/highest-priority object
         if button_pressed:
-            announcement = format_spatial_announcement(detections, distance_meters=distance_meters, is_full_scan=True)
+            primary = _pick_single_object(detections)
+            if primary is not None:
+                p_sonar = distance_meters if primary.get("col") == "middle" else None
+                announcement = format_spatial_announcement([primary], distance_meters=p_sonar)
+                if primary.get("track_id") is not None:
+                    self.announced_tracks_seen[primary["track_id"]] = now
+            else:
+                announcement = format_spatial_announcement([], distance_meters=distance_meters)
             self.last_spoken_time = now
             self.last_spoken_sig = self._make_sig(detections, distance_meters=distance_meters)
             self.last_spoken_text = announcement
-            for tid in current_track_ids:
-                self.announced_tracks_seen[tid] = now
             self.candidate_sig = None
             self.clear_start_time = None
             self.is_last_emergency = True
-            return True, announcement, "Tactile Button Pressed (Full Surroundings Scan)"
+            return True, announcement, "Tactile Button Pressed (Single Object Focus)"
 
         # 2. Critical Safety Proximity (< 0.50m = 50 cm Stop Hazard for Walking Reaction Time)
-        # PREEMPTS ongoing standard speech immediately!
+        # Speaks ONLY the single closest object.
         is_critical_close = (distance_meters is not None and 0.02 <= distance_meters < 0.50)
         if is_critical_close:
-            # Only repeat if distance dropped significantly (>= 10cm closer) or initial trigger
             if self.last_emergency_dist is None or (self.last_emergency_dist - distance_meters >= 0.10):
-                announcement = format_spatial_announcement(detections, distance_meters=distance_meters)
+                primary = _pick_single_object(detections)
+                announcement = format_spatial_announcement([primary] if primary else [], distance_meters=distance_meters)
                 self.last_spoken_time = now
                 self.last_spoken_sig = self._make_sig(detections, distance_meters=distance_meters, emergency=True)
                 self.last_spoken_text = announcement
@@ -1291,9 +1336,13 @@ def main():
             detections = detector.detect(frame, distance_meters=distance_meters, filter_unconfirmed=True)
             has_approaching = any(d.get("is_approaching", False) for d in detections)
 
-            # Update Hardware Alert Buzzer in real-time (Rapid alarm <50cm, pulsed warning <1.0m)
+            # Update Hardware Alert Buzzer in real-time (Progressive: SLOW <1.8m, WARNING <1.0m/approaching, CRITICAL <0.5m)
             if buzzer is not None:
-                buzzer.update(distance_meters=distance_meters, has_approaching=has_approaching)
+                closest_vd = None
+                vd_list = [d.get("visual_distance") for d in detections if d.get("visual_distance") is not None]
+                if vd_list:
+                    closest_vd = min(vd_list)
+                buzzer.update(distance_meters=distance_meters, has_approaching=has_approaching, visual_distance=closest_vd)
 
             # Live Terminal Image Processing Feedback (every 1.5 seconds)
             if not hasattr(main, '_last_print_time'):
