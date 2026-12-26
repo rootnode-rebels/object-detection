@@ -275,7 +275,7 @@ class ApproachTracker:
                 tc = trk["center"]
                 dist = np.hypot(center[0] - tc[0], center[1] - tc[1])
 
-                if iou > 0.20 or (dist < 130 and iou > 0.05) or dist < 65:
+                if iou > 0.15 or (dist < 140 and iou > 0.04) or dist < 70:
                     score = iou * 2.0 + (1.0 / (1.0 + dist * 0.02))
                     if score > best_score:
                         best_score = score
@@ -353,7 +353,11 @@ class ApproachTracker:
                 }
                 det["track_id"] = tid
                 det["hits"] = 1
-                det["is_confirmed"] = bool(distance_meters is not None and 0.0 < distance_meters < 1.0)
+                is_vert_edge = det.get("row") in ("top", "bottom")
+                det["is_confirmed"] = bool(
+                    (distance_meters is not None and 0.0 < distance_meters < 1.0)
+                    or (is_vert_edge and det.get("confidence", 0.0) >= 0.45)
+                )
                 det["is_approaching"] = False
                 det["approach_speed"] = None
                 det["growth_rate"] = 0.0
@@ -576,10 +580,12 @@ class YOLODetector:
                     col_label = "directly ahead"
 
                 # Row (Vertical: Top/Overhead, Middle/Chest, Bottom/Ground)
-                if center_y < orig_h / 3.0:
+                # Uses both center_y and bounding-box edges so upper/lower objects
+                # are reliably recognized even when partially extending toward the center.
+                if center_y < orig_h * 0.36 or (y1 < orig_h * 0.14 and y2 < orig_h * 0.65):
                     row = "top"
                     row_label = "overhead"
-                elif center_y > (orig_h * 2.0) / 3.0:
+                elif center_y > orig_h * 0.64 or (y2 > orig_h * 0.86 and y1 > orig_h * 0.35):
                     row = "bottom"
                     row_label = "ground level"
                 else:
@@ -599,9 +605,11 @@ class YOLODetector:
                     zone = f"{row}-{col}"
                     direction = f"{row_label} {col_label}"
 
-                # STRICT HARDWARE RULE: Distance is NEVER estimated from camera bounding boxes.
-                # The physical ultrasonic sensor (HC-SR04) is the single source of truth for distance.
-                visual_dist = None
+                # Distance fusion:
+                # Primary distance for center objects comes from the physical HC-SR04 ultrasonic sensor.
+                # Visual pinhole distance is stored as a fallback for off-center (left/right) objects
+                # outside the 15-degree sonar cone or when the sensor misses an angled/distant echo.
+                visual_dist = estimate_visual_distance([x1, y1, x2, y2], class_name, orig_h=orig_h, orig_w=orig_w)
 
                 detections.append({
                     "class": class_name,
@@ -613,7 +621,7 @@ class YOLODetector:
                     "col": col,
                     "center_x": center_x,
                     "center_y": center_y,
-                    "visual_distance": None
+                    "visual_distance": visual_dist
                 })
 
         detections.sort(key=lambda d: d["confidence"], reverse=True)
@@ -667,18 +675,48 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
             approaching_objects.append(d)
 
     # Multi-modal distance fusion helper:
-    # STRICT HARDWARE RULE: The physical ultrasonic sensor (HC-SR04) is the ONLY distance source.
-    # If the sensor is disconnected (distance_meters is None), NO distance is announced or fabricated.
-    # Distances under 1.0 meter are phrased in centimeters for immediate clarity to blind individuals.
+    # - Uses physical HC-SR04 ultrasonic sensor as primary source for center objects (< 2.95m).
+    # - Falls back to monocular pinhole geometry ("about X meters") when:
+    #     (a) object is off-center (left/right, outside the narrow ~15° ultrasonic cone), OR
+    #     (b) sonar is disconnected / returning None / open-space (>= 2.95m), OR
+    #     (c) sonar appears to be reading a background wall much further behind a close object.
+    def _format_metric(dist_m, approx=False):
+        prefix = "about " if approx else ""
+        if dist_m < 1.0:
+            return f", at {prefix}{int(round(dist_m * 100))} centimeters"
+        return f", at {prefix}{dist_m:.1f} meters"
+
     def _get_item_dist_str(items, is_center=False):
-        if is_center and distance_meters is not None and 0.02 <= distance_meters < 3.0:
-            if distance_meters < 1.0:
-                return f", at {int(round(distance_meters * 100))} centimeters"
-            return f", at {distance_meters:.1f} meters"
+        visual_d = None
+        if items:
+            v_candidates = [it.get("visual_distance") for it in items if it.get("visual_distance") is not None]
+            if v_candidates:
+                visual_d = min(v_candidates)
+
+        if is_center and distance_meters is not None and 0.02 <= distance_meters < 2.95:
+            # If sonar appears to be hitting a wall behind a closer object, note the closer visual estimate
+            if visual_d is not None and distance_meters >= 1.8 and visual_d < (distance_meters - 0.7):
+                return _format_metric(visual_d, approx=True)
+            return _format_metric(distance_meters, approx=False)
+
+        if visual_d is not None and 0.3 <= visual_d <= 6.0:
+            return _format_metric(visual_d, approx=True)
         return ""
 
+    # Helper to format a single item with vertical position (overhead / ground level) preserved
+    def _format_location_phrase(items, base_loc):
+        if not items:
+            return base_loc
+        top_it = items[0]
+        r = top_it.get("row", "middle")
+        if r == "top":
+            return f"overhead {base_loc}"
+        elif r == "bottom":
+            return f"on the ground {base_loc}"
+        return base_loc
+
     # Natural English item formatter (handles articles 'a', 'an', plurals)
-    def _format_item_names(items, max_count=2):
+    def _format_item_names(items, max_count=1):
         if not items:
             return ""
         parts = []
@@ -753,15 +791,18 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
             app_art = "an" if app_n[0].lower() in "aeiou" else "a"
             scan_parts.append(f"Caution, {app_art} {app_n} is approaching towards you")
         if center_items:
-            scan_parts.append(f"{m_name} directly in front of you{dist_str}")
+            c_loc = _format_location_phrase(center_items, "directly ahead")
+            scan_parts.append(f"{m_name} {c_loc}{dist_str}")
         elif sonar_center_detected:
             sonar_str = f"at {int(round(distance_meters * 100))} centimeters" if distance_meters < 1.0 else f"at {distance_meters:.1f} meters"
-            scan_parts.append(f"an obstacle directly in front of you, {sonar_str}")
+            scan_parts.append(f"an obstacle directly ahead, {sonar_str}")
 
         if left_items:
-            scan_parts.append(f"{l_name} on your left{l_dist_str}")
+            l_loc = _format_location_phrase(left_items, "on your left")
+            scan_parts.append(f"{l_name} {l_loc}{l_dist_str}")
         if right_items:
-            scan_parts.append(f"{r_name} on your right{r_dist_str}")
+            r_loc = _format_location_phrase(right_items, "on your right")
+            scan_parts.append(f"{r_name} {r_loc}{r_dist_str}")
 
         if zones["bottom-middle"] and not any(it in center_items for it in zones["bottom-middle"]):
             bm_names = _format_item_names(zones["bottom-middle"])
@@ -779,9 +820,10 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
                 action = "Center path is clear to walk."
             else:
                 action = "Path blocked, please step aside."
-            return f"Surroundings scan: There is {', '.join(scan_parts)}. {action}"
+            # Use period breaks between each item so TTS pauses naturally instead of rushing all objects together
+            return f"Surroundings scan. {'. '.join(scan_parts)}. {action}"
         else:
-            return "Surroundings scan: Path is completely clear ahead. Safe to walk straight."
+            return "Surroundings scan. Path is completely clear ahead. Safe to walk straight."
 
     # =========================================================
     # 1. Targeted Directional Query (Manual button query by blind user)
@@ -889,7 +931,8 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
     # =========================================================
     if has_overhead:
         top_names = _format_item_names(zones["top-middle"])
-        return f"Warning, overhead obstacle directly ahead: {top_names}. Duck or stop."
+        top_dist = _get_item_dist_str(zones["top-middle"], is_center=True)
+        return f"Warning, overhead obstacle directly ahead: {top_names}{top_dist}. Duck or stop."
 
     # =========================================================
     # 5. PRIORITY 4: IMMEDIATE PROXIMITY HAZARD (< 0.85m via Sonar / Vision)
@@ -934,22 +977,26 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
     has_right = bool(r_name)
     has_front = bool(m_name)
 
+    l_loc = _format_location_phrase(left_items, "on your left")
+    r_loc = _format_location_phrase(right_items, "on your right")
+    m_loc = _format_location_phrase(center_items, "directly in front of you")
+
     if not has_front and not has_left and not has_right:
         return "Path clear ahead. Continue straight."
     elif has_left and not has_front and not has_right:
-        return f"Caution, {l_name} on your left{l_dist_str}. Path ahead is open."
+        return f"Caution, {l_name} {l_loc}{l_dist_str}."
     elif has_right and not has_front and not has_left:
-        return f"Caution, {r_name} on your right{r_dist_str}. Path ahead is open."
+        return f"Caution, {r_name} {r_loc}{r_dist_str}."
     elif has_front and not has_left and not has_right:
-        return f"There is {m_name} directly in front of you{dist_str}. Move left or right to bypass."
+        return f"There is {m_name} {m_loc}{dist_str}."
     elif has_front and has_left and not has_right:
-        return f"There is {m_name} directly in front of you{dist_str}, and {l_name} on your left. Steer right."
+        return f"There is {m_name} {m_loc}{dist_str}."
     elif has_front and has_right and not has_left:
-        return f"There is {m_name} directly in front of you{dist_str}, and {r_name} on your right. Steer left."
+        return f"There is {m_name} {m_loc}{dist_str}."
     elif not has_front and has_left and has_right:
-        return f"There is {l_name} on your left and {r_name} on your right. Center corridor is open."
+        return f"There is {l_name} {l_loc}{l_dist_str}."
     else:
-        return f"There is {m_name} directly ahead{dist_str}, {l_name} on your left, and {r_name} on your right. Path blocked, please stop."
+        return f"There is {m_name} {m_loc}{dist_str}."
 
 
 if __name__ == "__main__":
