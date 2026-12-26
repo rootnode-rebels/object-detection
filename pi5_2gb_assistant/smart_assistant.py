@@ -372,7 +372,7 @@ class SpeechCoordinator:
        - macOS: say -r 135.
     4. Force/Interruption support: tactile push button halts current non-urgent speech immediately.
     """
-    def __init__(self, voice_speed=125):
+    def __init__(self, voice_speed=145):
         self.lock = threading.Lock()
         self.current_process = None
         self.is_speaking_flag = False
@@ -474,9 +474,9 @@ class SpeechCoordinator:
             import win32com.client
             voice = win32com.client.Dispatch("SAPI.SpVoice")
             self._sapi_voice = voice
-            # Set rate to -2 for calm, clear human speaking tempo
+            # Set rate to 0 for normal, natural human speaking tempo
             try:
-                voice.Rate = -2
+                voice.Rate = 0
                 voice.Volume = 100
             except Exception:
                 pass
@@ -486,9 +486,9 @@ class SpeechCoordinator:
         except Exception:
             pass
 
-        # Fallback to PowerShell System.Speech with rate -2 (calm, clear)
+        # Fallback to PowerShell System.Speech with rate 0 (normal 1.0x)
         try:
-            ps_cmd = f'Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = -2; $s.Speak("{sanitized}");'
+            ps_cmd = f'Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 0; $s.Speak("{sanitized}");'
             proc = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             with self.lock:
                 self.current_process = proc
@@ -508,7 +508,7 @@ class SpeechCoordinator:
            - aplay  : Direct ALSA with explicit 22050Hz sample rate and 200ms buffer (-B 200000)
         3. Single player process tracking enables instant, clean interruption with zero orphaned audio processes.
         """
-        spd = getattr(self, 'voice_speed', 125)
+        spd = getattr(self, 'voice_speed', 145)
         escaped_text = clean_text.replace("'", "").replace('"', '').replace(';', '').replace('&', '').strip()
         if not escaped_text:
             return
@@ -518,17 +518,20 @@ class SpeechCoordinator:
 
         for engine in ['espeak-ng', 'espeak']:
             try:
-                # Step 1: Render complete WAV into RAM disk in ~5ms with calm pacing & clear word gap (-g 8)
-                gen_cmd = [engine, '-ven-us', f'-s{spd}', '-g', '8', '-p48', '-a100', '-w', wav_path, escaped_text]
+                # Step 1: Render complete WAV into RAM disk with natural conversational speed & spacing (-g 2)
+                gen_cmd = [engine, '-ven-us', f'-s{spd}', '-g', '2', '-p50', '-a100', '-w', wav_path, escaped_text]
                 ret = subprocess.run(gen_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0)
                 if ret.returncode != 0 or not os.path.exists(wav_path):
                     continue
 
                 # Step 2: Play rendered WAV with highest-fidelity available player
+                # Larger PipeWire latency buffer (4096/48000 ~85ms) prevents Bluetooth A2DP crackling/breaking on Pi 5
+                pw_env = os.environ.copy()
+                pw_env.setdefault("PIPEWIRE_LATENCY", "4096/48000")
                 player_candidates = [
                     ['pw-play', wav_path],
-                    ['paplay', wav_path],
-                    ['aplay', '-q', '-D', 'default', '-r', '22050', '-f', 'S16_LE', '-c', '1', '-B', '200000', wav_path],
+                    ['paplay', '--latency-msec=200', wav_path],
+                    ['aplay', '-q', '-D', 'default', '-r', '22050', '-f', 'S16_LE', '-c', '1', '-B', '250000', wav_path],
                     ['aplay', '-q', '-D', 'default', wav_path],
                     ['aplay', '-q', wav_path]
                 ]
@@ -539,7 +542,8 @@ class SpeechCoordinator:
                         proc = subprocess.Popen(
                             play_cmd,
                             stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL
+                            stderr=subprocess.DEVNULL,
+                            env=pw_env if play_cmd[0] == 'pw-play' else None
                         )
                         with self.lock:
                             self.current_process = proc
@@ -567,7 +571,7 @@ class SpeechCoordinator:
             # Step 3: Direct engine fallback
             try:
                 proc = subprocess.Popen(
-                    [engine, '-ven-us', f'-s{spd}', '-g', '8', '-p48', '-a100', escaped_text],
+                    [engine, '-ven-us', f'-s{spd}', '-g', '2', '-p50', '-a100', escaped_text],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
@@ -855,7 +859,7 @@ class AssistiveAlertManager:
     6. Rapid Clear Path: Announces 'Path clear ahead' after 1.6s of confirmed open path.
     7. Instant On-Demand Query: Tactile button press triggers an immediate full scan at any time.
     """
-    def __init__(self, change_debounce=1.6, clear_delay=1.6, post_speech_cooldown=1.2, emergency_cooldown=1.5, track_ttl=6.0):
+    def __init__(self, change_debounce=1.6, clear_delay=1.6, post_speech_cooldown=1.8, emergency_cooldown=2.5, track_ttl=6.0):
         self.change_debounce = change_debounce
         self.clear_delay = clear_delay
         self.post_speech_cooldown = post_speech_cooldown
@@ -866,6 +870,7 @@ class AssistiveAlertManager:
         self.last_spoken_sig = None
         self.last_spoken_text = ""
         self.is_last_emergency = False
+        self.last_emergency_time = 0.0
         
         # Track-level & semantic memory with TTL (grace period for head turns):
         self.announced_tracks_seen = {}       # {track_id: last_seen_time}
@@ -943,25 +948,26 @@ class AssistiveAlertManager:
             self.last_emergency_dist = None
 
         # 3. Dynamic Hazard: Newly approaching objects that haven't been warned yet
-        # PREEMPTS ongoing standard speech!
+        # Wait for cooldown & never interrupt an active announcement with a non-critical bbox jitter.
         newly_approaching = [
             d for d in detections 
             if d.get("is_approaching") and d.get("track_id") not in self.announced_approaches
         ]
         if newly_approaching:
-            if (now - self.last_spoken_time < self.emergency_cooldown) and self.is_last_emergency:
+            if is_currently_speaking or (now - self.last_emergency_time < self.emergency_cooldown) or (time_since_finished < self.post_speech_cooldown):
                 return False, None, None
-            
-            announcement = format_spatial_announcement(detections, distance_meters=distance_meters)
+
+            top_app = max(newly_approaching, key=lambda d: d.get("confidence", 0.0))
+            app_sonar = distance_meters if top_app.get("col") == "middle" else None
+            announcement = format_spatial_announcement([top_app], distance_meters=app_sonar)
             self.last_spoken_time = now
-            self.last_spoken_sig = self._make_sig(detections, distance_meters=distance_meters, emergency=True)
+            self.last_emergency_time = now
             self.last_spoken_text = announcement
-            self.is_last_emergency = True
-            for d in newly_approaching:
-                if d.get("track_id") is not None:
-                    self.announced_approaches.add(d["track_id"])
-                    self.announced_tracks_seen[d["track_id"]] = now
-            return True, announcement, "Approaching Hazard Alert"
+            self.is_last_emergency = False
+            if top_app.get("track_id") is not None:
+                self.announced_approaches.add(top_app["track_id"])
+                self.announced_tracks_seen[top_app["track_id"]] = now
+            return True, announcement, f"Approaching Hazard Alert ({top_app['class']})"
 
         # 4. Speech pacing guard for standard navigation:
         if is_currently_speaking or time_since_finished < self.post_speech_cooldown:
@@ -1117,7 +1123,7 @@ def main():
     parser.add_argument("--resolution", type=int, default=320, choices=[320, 640],
                         help="YOLO input resolution: 320 for high FPS (~15-20 FPS on Pi 5), 640 for max accuracy")
     parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold (default: 0.35 for better overhead/ground detection)")
-    parser.add_argument("--voice-speed", type=int, default=125, help="TTS speaking speed in words per minute (default: 125)")
+    parser.add_argument("--voice-speed", type=int, default=145, help="TTS speaking speed in words per minute (default: 145)")
     parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0)")
     parser.add_argument("--headless", action="store_true", help="Run without graphical display window")
     parser.add_argument("--classes", type=str, default=None,
