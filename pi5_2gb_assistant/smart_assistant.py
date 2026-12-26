@@ -516,47 +516,67 @@ class SpeechCoordinator:
         ramdisk_dir = "/dev/shm" if os.path.exists("/dev/shm") else "/tmp"
         wav_path = os.path.join(ramdisk_dir, f"tts_{os.getpid()}_{int(time.time() * 1000) % 10000}.wav")
 
+        # Larger PipeWire latency buffer (4096/48000 ~85ms) prevents Bluetooth A2DP crackling/breaking on Pi 5
+        pw_env = os.environ.copy()
+        pw_env.setdefault("PIPEWIRE_LATENCY", "4096/48000")
+        player_candidates = [
+            ['pw-play', wav_path],
+            ['paplay', '--latency-msec=200', wav_path],
+            ['aplay', '-q', '-D', 'default', '-r', '22050', '-f', 'S16_LE', '-c', '1', '-B', '250000', wav_path],
+            ['aplay', '-q', '-D', 'default', wav_path],
+            ['aplay', '-q', wav_path]
+        ]
+
+        def _play_wav_file():
+            for play_cmd in player_candidates:
+                try:
+                    proc = subprocess.Popen(
+                        play_cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=pw_env if play_cmd[0] == 'pw-play' else None
+                    )
+                    with self.lock:
+                        self.current_process = proc
+                    proc.wait(timeout=10.0)
+                    if proc.returncode == 0:
+                        return True
+                except FileNotFoundError:
+                    continue
+                except Exception:
+                    pass
+            return False
+
+        # Priority 1: SVOX Pico TTS (pico2wave) — dramatically clearer, natural human-like offline voice!
+        # Install on Pi with: sudo apt install libttspico-utils -y
+        try:
+            ret = subprocess.run(
+                ['pico2wave', '-l', 'en-US', '-w', wav_path, escaped_text],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0
+            )
+            if ret.returncode == 0 and os.path.exists(wav_path):
+                if _play_wav_file():
+                    return
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+        finally:
+            try:
+                if os.path.exists(wav_path):
+                    os.remove(wav_path)
+            except Exception:
+                pass
+
+        # Priority 2: espeak-ng / espeak tuned for maximum clarity (-ven-us+m3, -s140, -g 3, -p46, -a150)
         for engine in ['espeak-ng', 'espeak']:
             try:
-                # Step 1: Render complete WAV into RAM disk with natural conversational speed & spacing (-g 2)
-                gen_cmd = [engine, '-ven-us', f'-s{spd}', '-g', '2', '-p50', '-a100', '-w', wav_path, escaped_text]
+                gen_cmd = [engine, '-ven-us+m3', f'-s{spd}', '-g', '3', '-p46', '-a150', '-w', wav_path, escaped_text]
                 ret = subprocess.run(gen_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0)
                 if ret.returncode != 0 or not os.path.exists(wav_path):
                     continue
 
-                # Step 2: Play rendered WAV with highest-fidelity available player
-                # Larger PipeWire latency buffer (4096/48000 ~85ms) prevents Bluetooth A2DP crackling/breaking on Pi 5
-                pw_env = os.environ.copy()
-                pw_env.setdefault("PIPEWIRE_LATENCY", "4096/48000")
-                player_candidates = [
-                    ['pw-play', wav_path],
-                    ['paplay', '--latency-msec=200', wav_path],
-                    ['aplay', '-q', '-D', 'default', '-r', '22050', '-f', 'S16_LE', '-c', '1', '-B', '250000', wav_path],
-                    ['aplay', '-q', '-D', 'default', wav_path],
-                    ['aplay', '-q', wav_path]
-                ]
-
-                played = False
-                for play_cmd in player_candidates:
-                    try:
-                        proc = subprocess.Popen(
-                            play_cmd,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            env=pw_env if play_cmd[0] == 'pw-play' else None
-                        )
-                        with self.lock:
-                            self.current_process = proc
-                        proc.wait(timeout=10.0)
-                        if proc.returncode == 0:
-                            played = True
-                            break
-                    except FileNotFoundError:
-                        continue
-                    except Exception:
-                        pass
-
-                if played:
+                if _play_wav_file():
                     return
 
             except Exception:
@@ -571,7 +591,7 @@ class SpeechCoordinator:
             # Step 3: Direct engine fallback
             try:
                 proc = subprocess.Popen(
-                    [engine, '-ven-us', f'-s{spd}', '-g', '2', '-p50', '-a100', escaped_text],
+                    [engine, '-ven-us+m3', f'-s{spd}', '-g', '3', '-p46', '-a150', escaped_text],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
@@ -1122,7 +1142,7 @@ def main():
     parser.add_argument("--model", type=str, default=None, help="Path to YOLOv8 ONNX model")
     parser.add_argument("--resolution", type=int, default=320, choices=[320, 640],
                         help="YOLO input resolution: 320 for high FPS (~15-20 FPS on Pi 5), 640 for max accuracy")
-    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold (default: 0.35 for better overhead/ground detection)")
+    parser.add_argument("--conf", type=float, default=0.50, help="Confidence threshold (default: 0.50 to prevent false detections)")
     parser.add_argument("--voice-speed", type=int, default=145, help="TTS speaking speed in words per minute (default: 145)")
     parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0)")
     parser.add_argument("--headless", action="store_true", help="Run without graphical display window")
