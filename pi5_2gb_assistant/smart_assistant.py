@@ -97,26 +97,43 @@ class HardwareBuzzer:
 
     def update(self, distance_meters, has_approaching=False, visual_distance=None):
         """
-        Dynamically adjusts buzzer pulsing based on proximity and approaching motion:
-        - CRITICAL (< 0.50m)              : Rapid urgent beep (70ms on, 70ms off)
-        - WARNING  (0.50m - 1.00m or approaching): Medium caution beep (140ms on, 220ms off)
-        - NEAR     (1.00m - 1.80m)        : Slow gentle beep (100ms on, 600ms off)
-        - SILENT   (>= 1.80m / clear)     : Off
+        Parking-sensor style progressive proximity buzzer.
+        Uses physical HC-SR04 distance when connected; ALWAYS falls back to camera
+        visual distance when sonar is offline so close/approaching objects still beep!
+
+        Tiers:
+        - ULTRA    (< 0.30m)        : Ultra-rapid alarm (50ms on, 30ms off)
+        - CRITICAL (0.30m - 0.60m)  : Fast urgent beep (60ms on, 70ms off)
+        - WARNING  (0.60m - 1.00m)  : Medium warning beep (80ms on, 180ms off)
+        - NEAR     (1.00m - 1.80m)  : Slow gentle beep (90ms on, 450ms off)
+        - SILENT   (>= 1.80m / none): Off
         """
         if not self.enabled:
             return
 
-        effective_dist = distance_meters
-        if effective_dist is None and has_approaching and visual_distance is not None:
-            effective_dist = visual_distance
+        # Always fall back to camera visual distance when physical sonar is offline
+        effective_dist = distance_meters if distance_meters is not None else visual_distance
 
         target_state = "SILENT"
-        if effective_dist is not None and 0.02 <= effective_dist < 0.50:
+        if effective_dist is not None and 0.02 <= effective_dist < 0.30:
+            target_state = "ULTRA"
+        elif effective_dist is not None and 0.30 <= effective_dist < 0.60:
             target_state = "CRITICAL"
-        elif (effective_dist is not None and 0.50 <= effective_dist < 1.00) or has_approaching:
+        elif effective_dist is not None and 0.60 <= effective_dist < 1.00:
             target_state = "WARNING"
         elif effective_dist is not None and 1.00 <= effective_dist < 1.80:
             target_state = "NEAR"
+        elif has_approaching:
+            target_state = "WARNING"
+
+        # Bump urgency one tier faster when an object is actively approaching
+        if has_approaching:
+            if target_state == "NEAR":
+                target_state = "WARNING"
+            elif target_state == "WARNING":
+                target_state = "CRITICAL"
+            elif target_state == "CRITICAL":
+                target_state = "ULTRA"
 
         if target_state == self.current_state:
             return
@@ -125,15 +142,14 @@ class HardwareBuzzer:
             self.current_state = target_state
             if self.buzzer is not None:
                 try:
-                    if target_state == "CRITICAL":
-                        # Rapid urgent beeps: 70ms on, 70ms off
-                        self.buzzer.beep(on_time=0.07, off_time=0.07, background=True)
+                    if target_state == "ULTRA":
+                        self.buzzer.beep(on_time=0.05, off_time=0.03, background=True)
+                    elif target_state == "CRITICAL":
+                        self.buzzer.beep(on_time=0.06, off_time=0.07, background=True)
                     elif target_state == "WARNING":
-                        # Medium caution beeps: 140ms on, 220ms off
-                        self.buzzer.beep(on_time=0.14, off_time=0.22, background=True)
+                        self.buzzer.beep(on_time=0.08, off_time=0.18, background=True)
                     elif target_state == "NEAR":
-                        # Slow approaching awareness beeps: 100ms on, 600ms off
-                        self.buzzer.beep(on_time=0.10, off_time=0.60, background=True)
+                        self.buzzer.beep(on_time=0.09, off_time=0.45, background=True)
                     else:
                         self.buzzer.off()
                 except Exception:
