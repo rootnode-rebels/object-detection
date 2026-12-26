@@ -59,7 +59,7 @@ The setup connects the HC-SR04 ultrasonic sensor, tactile push button, camera, a
 graph TD
     subgraph Raspberry_Pi_5 ["Raspberry Pi 5 Host"]
         CSI["MIPI CSI / USB Port"]
-        AUDIO_OUT["3.5mm Jack / USB Audio"]
+        AUDIO_OUT["Bluetooth / PipeWire (pw-play) / USB Audio"]
         
         subgraph GPIO_Header ["40-Pin GPIO Header"]
             PIN2["Pin 2: 5V Power"]
@@ -67,6 +67,8 @@ graph TD
             PIN16["Pin 16: GPIO 23 (TRIG)"]
             PIN18["Pin 18: GPIO 24 (ECHO Safe)"]
             PIN11["Pin 11: GPIO 17 (Button)"]
+            PIN13["Pin 13: GPIO 27 (Buzzer +)"]
+            PIN14["Pin 14: GND (Buzzer -)"]
         end
     end
 
@@ -85,8 +87,9 @@ graph TD
 
     subgraph Peripherals ["Peripherals & Feedback"]
         BTN["Tactile Push Button"]
+        BZ["Active Alert Buzzer"]
         CAM["Pi Camera Module 3 / USB Cam"]
-        SPK["Speaker / Headphones"]
+        SPK["Bluetooth Headset / Speaker"]
     end
 
     %% Camera Link
@@ -111,6 +114,10 @@ graph TD
     PIN11 -->|"Pull-Up Input"| BTN
     BTN --- PIN6
 
+    %% Buzzer Wiring
+    PIN13 -->|"Alert Signal"| BZ
+    BZ --- PIN14
+
     classDef rpi fill:#c51a4a,stroke:#800020,stroke-width:2px,color:#fff;
     classDef sensor fill:#2e7d32,stroke:#1b5e20,stroke-width:2px,color:#fff;
     classDef divider fill:#f57c00,stroke:#b26a00,stroke-width:2px,color:#fff;
@@ -119,7 +126,7 @@ graph TD
     class Raspberry_Pi_5,GPIO_Header rpi;
     class Ultrasonic_Sensor sensor;
     class Voltage_Divider divider;
-    class Peripherals,BTN,CAM,SPK io;
+    class Peripherals,BTN,BZ,CAM,SPK io;
 ```
 
 ---
@@ -133,8 +140,10 @@ graph TD
 | **Pin 16** | `GPIO 23` | HC-SR04 `TRIG` | Signal (Yellow/Orange) | Sends $10\mu\text{s}$ ultrasonic pulse |
 | **Pin 18** | `GPIO 24` | Center node of Voltage Divider ($1\text{k}\Omega / 2\text{k}\Omega$) | Signal (Green) | Stepped-down 3.3V safe Echo input |
 | **Pin 11** | `GPIO 17` | Push Button Terminal 1 | Signal (Blue) | Internal pull-up enabled in software |
+| **Pin 13** | `GPIO 27` | Active Alert Buzzer (`+`) | Signal (Red) | Rapid alarm `<0.50m`, warning `0.50–1.00m`, button chirp |
+| **Pin 14** | `GND` | Active Alert Buzzer (`-`) | Ground (Black) | Side-by-side with Pin 13 |
 | **CSI / USB** | `CAM / USB 3.0`| Camera Module 3 or USB Webcam | Video In | Live camera stream |
-| **3.5mm / USB**| `Audio Jack` | Mini Speaker / Amplified Speaker | Audio Out | Spoken voice alerts via `espeak` |
+| **BT / 3.5mm / USB**| `Audio Out` | Bluetooth Headset / Speaker | Audio Out | Spoken voice alerts via `espeak-ng` (`125 wpm`) + `pw-play` |
 
 > [!CAUTION]
 > **Protecting Raspberry Pi 5 3.3V GPIO Pins**:
@@ -162,25 +171,24 @@ flowchart TD
 
     subgraph Video_Inference ["2. Continuous Video & CPU Inference Pipeline"]
         READY_VOICE --> FRAME_LOOP["Read Frame from Buffer-Free Stream"]
-        FRAME_LOOP --> BLOB_NORM["Normalize Blob (320x320 / 640x640)"]
+        FRAME_LOOP --> BLOB_NORM["Letterbox Normalize Blob (320x320 / 640x640)"]
         BLOB_NORM --> CPU_FORWARD["OpenCV DNN Forward Pass (ARM NEON / SIMD)"]
-        CPU_FORWARD --> NMS_FILTER["Vectorized NMS Candidate Extraction"]
-        NMS_FILTER --> SPATIAL_PARTITION["Multi-Sector Spatial Partitioning<br/>Left (<35%) | Middle (35-65%) | Right (>65%)"]
+        CPU_FORWARD --> NMS_FILTER["Vectorized NMS (--conf 0.35)"]
+        NMS_FILTER --> SPATIAL_PARTITION["Edge-Aware 9-Zone Partitioning<br/>Top (Overhead) | Middle (Chest) | Bottom (Ground)<br/>× Left | Center | Right"]
     end
 
-    subgraph Trigger_Eval ["3. Proximity & Trigger Evaluation"]
-        SPATIAL_PARTITION --> POLL_SENSORS["Poll HC-SR04 Distance & Button / Sector Hotkeys"]
-        POLL_SENSORS --> CHECK_TRIGGER{"Trigger Condition Met?<br/>Obstacle < 1.0m OR Button / Hotkey Pressed<br/>AND Cooldown > 3.0s"}
+    subgraph Trigger_Eval ["3. Distance Fusion, Buzzer & Trigger Evaluation"]
+        SPATIAL_PARTITION --> POLL_SENSORS["Poll HC-SR04 (lgpio IRQ, 32ms timeout,<br/>CLEAR_OPEN isolation, window=3) + Button"]
+        POLL_SENSORS --> FUSE_DIST["Distance Fusion<br/>Center valid sonar -> Exact cm/m<br/>Off-center / open / wall -> Pinhole 'about X m'"]
+        FUSE_DIST --> BUZZER_UPD["Update HardwareBuzzer (GPIO 27)<br/>CRITICAL <0.5m | WARNING 0.5–1.0m | CHIRP"]
+        BUZZER_UPD --> CHECK_TRIGGER{"Unannounced Obstacle OR<br/>Critical <0.5m OR Button Pressed?"}
     end
 
-    subgraph Audio_Feedback ["4. Prioritized Spatial Audio Alerts"]
-        CHECK_TRIGGER -- Yes --> FORMAT_SPEECH["Construct Prioritized Spatial Announcement<br/>(format_spatial_announcement)"]
-        FORMAT_SPEECH --> PRIORITY_DIR{"Direct Path (Middle) Obstacle?"}
-        PRIORITY_DIR -- Yes --> ANNOUNCE_MID["Announce High-Priority Middle Hazard First<br/>'Directly ahead: [object] at [dist]m'"]
-        PRIORITY_DIR -- No / Next --> ANNOUNCE_SIDES["Announce Flanking Objects<br/>'To your left: [item], on your right: [item]'"]
-        ANNOUNCE_MID --> TTS_ASYNC["Non-Blocking Voice Synthesis<br/>(espeak / Windows SAPI / macOS say)"]
-        ANNOUNCE_SIDES --> TTS_ASYNC
-        TTS_ASYNC --> RESET_COOLDOWN["Reset 3.0s Cooldown Timer"]
+    subgraph Audio_Feedback ["4. Sequential Prioritized Voice Alerts"]
+        CHECK_TRIGGER -- Yes --> PICK_ONE["Pick Highest-Priority Object Only<br/>(Center > Ground/Overhead > Sides > Conf)"]
+        PICK_ONE --> FORMAT_SPEECH["Format Clear Single-Object Announcement<br/>(preserves overhead / on the ground labels)"]
+        FORMAT_SPEECH --> TTS_ASYNC["Non-Blocking TTS via /dev/shm + pw-play<br/>(espeak-ng -s125 -g 8 -p48)"]
+        TTS_ASYNC --> RESET_COOLDOWN["Mark Only Selected Track Announced<br/>Wait post_speech_cooldown (1.2s) for Next"]
     end
 
     subgraph Telemetry_HUD ["5. Real-Time Telemetry & Sector HUD"]
@@ -315,6 +323,15 @@ The custom-trained assistive model detects 92 essential indoor, outdoor, and haz
 ├── README.md                   # Project documentation & wiring diagrams
 └── .gitignore                  # Git ignore rules
 ```
+
+---
+
+## 🆕 Recent `pi5_2gb_assistant` Updates (`a121536`, `8e52e82`, `aaac323`)
+
+* **Sequential Single-Object Alerts**: When 3+ objects appear simultaneously, they are announced **one at a time** (highest priority first, `1.2s` pause between cues) instead of crammed into one sentence.
+* **Accurate Sonar + Visual Fallback**: `CLEAR_OPEN` (`3.0m`) timeout isolation, tighter `32ms` echo timeout, `0.50m` spike guard, `window_size=3`, and automatic pinhole `"about X meters"` fallback for off-center objects or wall-bounce mismatches.
+* **Improved Overhead & Ground Detection**: Edge-aware vertical 9-zone classification (`top` / `middle` / `bottom`), preserved `overhead` and `on the ground` phrasing on left/center/right, and lowered default `--conf 0.35`.
+* **Slower, Clearer Voice Output**: Default TTS pacing lowered from `170` → `125 wpm` with `-g 8` word-gap pause and configurable `--voice-speed`.
 
 ---
 
