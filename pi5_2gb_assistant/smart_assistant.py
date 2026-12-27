@@ -1037,8 +1037,7 @@ class AssistiveAlertManager:
         if button_pressed:
             primary = _pick_single_object(detections)
             if primary is not None:
-                p_sonar = distance_meters if primary.get("col") == "middle" else None
-                announcement = format_spatial_announcement([primary], distance_meters=p_sonar)
+                announcement = format_spatial_announcement(detections, distance_meters=distance_meters)
                 if primary.get("track_id") is not None:
                     self.announced_tracks_seen[primary["track_id"]] = now
             else:
@@ -1052,12 +1051,10 @@ class AssistiveAlertManager:
             return True, announcement, "Tactile Button Pressed (Single Object Focus)"
 
         # 2. Critical Safety Proximity (< 0.50m = 50 cm Stop Hazard for Walking Reaction Time)
-        # Speaks ONLY the single closest object.
         is_critical_close = (distance_meters is not None and 0.02 <= distance_meters < 0.50)
         if is_critical_close:
             if self.last_emergency_dist is None or (self.last_emergency_dist - distance_meters >= 0.10):
-                primary = _pick_single_object(detections)
-                announcement = format_spatial_announcement([primary] if primary else [], distance_meters=distance_meters)
+                announcement = format_spatial_announcement(detections, distance_meters=distance_meters)
                 self.last_spoken_time = now
                 self.last_spoken_sig = self._make_sig(detections, distance_meters=distance_meters, emergency=True)
                 self.last_spoken_text = announcement
@@ -1079,8 +1076,7 @@ class AssistiveAlertManager:
                 return False, None, None
 
             top_app = max(newly_approaching, key=lambda d: d.get("confidence", 0.0))
-            app_sonar = distance_meters if top_app.get("col") == "middle" else None
-            announcement = format_spatial_announcement([top_app], distance_meters=app_sonar)
+            announcement = format_spatial_announcement(detections, distance_meters=distance_meters)
             self.last_spoken_time = now
             self.last_emergency_time = now
             self.last_spoken_text = announcement
@@ -1139,10 +1135,7 @@ class AssistiveAlertManager:
                         unannounced.sort(key=_obj_priority, reverse=True)
                         selected = unannounced[0]
                         selected_tid = selected.get("track_id")
-                        # Only pass center sonar distance when the selected object is actually in the center column;
-                        # otherwise side objects would be masked by "an obstacle directly in front of you".
-                        selected_sonar = distance_meters if selected.get("col") == "middle" else None
-                        fresh_text = format_spatial_announcement([selected], distance_meters=selected_sonar)
+                        fresh_text = format_spatial_announcement(detections, distance_meters=distance_meters)
                         self.last_spoken_time = now
                         self.last_spoken_text = fresh_text
                         if selected_tid is not None:
