@@ -887,23 +887,28 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
         app_dist_str = _get_item_dist_str([top_app], is_center=("middle" in app_zone and "center" in app_zone))
 
         if "middle" in app_zone and "center" in app_zone:
+            evasion = "Move to your right." if not right_items else ("Move to your left." if not left_items else "Step back carefully.")
             if is_fast:
                 evasion = "Step to your right immediately." if not right_items else ("Step to your left immediately." if not left_items else "Step back immediately.")
                 return f"Warning! {app_name.capitalize()} approaching fast directly ahead{app_dist_str}! {evasion}"
             else:
-                return f"Caution, {app_name} is approaching towards you directly ahead{app_dist_str}."
+                return f"Caution, {app_name} is approaching towards you directly ahead{app_dist_str}. {evasion}"
         elif "left" in app_zone:
+            evasion = "Move to your right." if not right_items else "Center or right is tighter, slow down."
             if is_fast:
-                return f"Warning! {app_name.capitalize()} approaching fast on your left! Step to your right."
-            return f"Caution, {app_name} approaching on your left{app_dist_str}."
+                return f"Warning! {app_name.capitalize()} approaching fast on your left{app_dist_str}! Step to your right."
+            return f"Caution, {app_name} approaching on your left{app_dist_str}. {evasion}"
         elif "right" in app_zone:
+            evasion = "Move to your left." if not left_items else "Center or left is tighter, slow down."
             if is_fast:
-                return f"Warning! {app_name.capitalize()} approaching fast on your right! Step to your left."
-            return f"Caution, {app_name} approaching on your right{app_dist_str}."
+                return f"Warning! {app_name.capitalize()} approaching fast on your right{app_dist_str}! Step to your left."
+            return f"Caution, {app_name} approaching on your right{app_dist_str}. {evasion}"
         elif "bottom" in app_zone:
-            return f"Warning, {app_name} approaching directly ahead on the ground{app_dist_str}. Watch your step."
+            evasion = "Move to your right." if not right_items else ("Move to your left." if not left_items else "Watch your step.")
+            return f"Warning, {app_name} approaching directly ahead on the ground{app_dist_str}. {evasion}"
         elif "top" in app_zone:
-            return f"Warning, overhead {app_name} approaching directly ahead{app_dist_str}. Watch your head."
+            evasion = "Move to your right." if not right_items else ("Move to your left." if not left_items else "Watch your head.")
+            return f"Warning, overhead {app_name} approaching directly ahead{app_dist_str}. {evasion}"
 
     # =========================================================
     # 3. PRIORITY 2: GROUND HAZARDS (Fall / Trip Risks: Stairs, Potholes, Manholes)
@@ -937,9 +942,14 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
     if distance_meters is not None and 0.02 <= distance_meters < 0.85:
         cm = int(round(distance_meters * 100))
         if cm <= 50:
-            if m_name:
-                return f"Stop! {m_name.capitalize()} directly ahead, at {cm} centimeters! Stop."
-            return f"Stop! Close obstacle directly ahead, at {cm} centimeters! Stop."
+            obs = m_name.capitalize() if m_name else "Close obstacle"
+            if not l_name and r_name:
+                return f"Stop! {obs} directly ahead, at {cm} centimeters! Left side is clear."
+            elif not r_name and l_name:
+                return f"Stop! {obs} directly ahead, at {cm} centimeters! Right side is clear."
+            elif not l_name and not r_name:
+                return f"Stop! {obs} directly ahead, at {cm} centimeters! Step aside to the left or right."
+            return f"Stop! {obs} directly ahead, at {cm} centimeters! Both sides blocked, stop."
         obs = m_name if m_name else "an obstacle"
         if not l_name and r_name:
             return f"Stop! There is {obs} directly in front of you, at {cm} centimeters. Step aside to the left."
@@ -981,19 +991,19 @@ def format_spatial_announcement(detections, distance_meters=None, target_zone=No
     if not has_front and not has_left and not has_right:
         return "Path clear ahead. Continue straight."
     elif has_left and not has_front and not has_right:
-        return f"Caution, {l_name} {l_loc}{l_dist_str}."
+        return f"Caution, {l_name} {l_loc}{l_dist_str}. Right side is clear."
     elif has_right and not has_front and not has_left:
-        return f"Caution, {r_name} {r_loc}{r_dist_str}."
+        return f"Caution, {r_name} {r_loc}{r_dist_str}. Left side is clear."
     elif has_front and not has_left and not has_right:
-        return f"There is {m_name} {m_loc}{dist_str}."
+        return f"There is {m_name} {m_loc}{dist_str}. Left or right side is clear."
     elif has_front and has_left and not has_right:
-        return f"There is {m_name} {m_loc}{dist_str}."
+        return f"There is {m_name} {m_loc}{dist_str}, and {l_name} {l_loc}{l_dist_str}. Move to your right."
     elif has_front and has_right and not has_left:
-        return f"There is {m_name} {m_loc}{dist_str}."
+        return f"There is {m_name} {m_loc}{dist_str}, and {r_name} {r_loc}{r_dist_str}. Move to your left."
     elif not has_front and has_left and has_right:
-        return f"There is {l_name} {l_loc}{l_dist_str}."
+        return f"There is {l_name} {l_loc}{l_dist_str}, and {r_name} {r_loc}{r_dist_str}. Center path is clear."
     else:
-        return f"There is {m_name} {m_loc}{dist_str}."
+        return f"There is {m_name} {m_loc}{dist_str}. Both sides blocked, slow down."
 
 
 if __name__ == "__main__":
