@@ -410,6 +410,11 @@ class SpeechCoordinator:
         self.last_speech_finished = 0.0
         self._sapi_voice = None
         self.voice_speed = voice_speed
+        self._gen = 0
+
+    def _is_interrupted(self, gen):
+        with self.lock:
+            return gen != self._gen
 
     def is_speaking(self):
         with self.lock:
@@ -432,6 +437,7 @@ class SpeechCoordinator:
 
     def stop_current(self):
         with self.lock:
+            self._gen += 1
             if self.current_process is not None:
                 try:
                     if self.current_process.poll() is None:
@@ -469,10 +475,15 @@ class SpeechCoordinator:
         if force:
             self.stop_current()
 
-        threading.Thread(target=self._play_worker, args=(clean_text,), daemon=True).start()
-
-    def _play_worker(self, clean_text):
         with self.lock:
+            gen = self._gen
+
+        threading.Thread(target=self._play_worker, args=(clean_text, gen), daemon=True).start()
+
+    def _play_worker(self, clean_text, gen=None):
+        with self.lock:
+            if gen is not None and gen != self._gen:
+                return
             self.is_speaking_flag = True
             self.last_speech_started = time.time()
 
@@ -485,16 +496,17 @@ class SpeechCoordinator:
             if sys.platform == "win32":
                 self._play_windows(clean_text)
             elif sys.platform.startswith("linux"):
-                self._play_linux(clean_text)
+                self._play_linux(clean_text, gen)
             elif sys.platform == "darwin":
                 self._play_darwin(clean_text)
             else:
-                self._play_linux(clean_text)
+                self._play_linux(clean_text, gen)
         finally:
             with self.lock:
-                self.is_speaking_flag = False
-                self.current_process = None
-                self.last_speech_finished = time.time()
+                if gen is None or gen == self._gen:
+                    self.is_speaking_flag = False
+                    self.current_process = None
+                    self.last_speech_finished = time.time()
 
     def _play_windows(self, clean_text):
         sanitized = clean_text.replace('"', '').replace("'", "")
@@ -526,7 +538,7 @@ class SpeechCoordinator:
         except Exception:
             pass
 
-    def _play_linux(self, clean_text):
+    def _play_linux(self, clean_text, gen=None):
         """
         High-fidelity, non-blocking Linux / Raspberry Pi speech synthesis engine.
         Key optimizations for Raspberry Pi 5:
@@ -536,11 +548,16 @@ class SpeechCoordinator:
            - pw-play: Native PipeWire on Raspberry Pi OS Bookworm / Trixie (flawless hardware sync)
            - paplay : PulseAudio / PipeWire ALSA bridge
            - aplay  : Direct ALSA with explicit 22050Hz sample rate and 200ms buffer (-B 200000)
-        3. Single player process tracking enables instant, clean interruption with zero orphaned audio processes.
+        3. Single player process tracking with generation counter enables instant, clean interruption
+           with zero orphaned audio processes and zero fallback overlap.
+        4. Female voice only (pico2wave en-US primary, espeak-ng -ven-us+f3 fallback).
         """
         spd = getattr(self, 'voice_speed', 145)
         escaped_text = clean_text.replace("'", "").replace('"', '').replace(';', '').replace('&', '').strip()
         if not escaped_text:
+            return
+
+        if gen is not None and self._is_interrupted(gen):
             return
 
         ramdisk_dir = "/dev/shm" if os.path.exists("/dev/shm") else "/tmp"
@@ -559,6 +576,8 @@ class SpeechCoordinator:
 
         def _play_wav_file():
             for play_cmd in player_candidates:
+                if gen is not None and self._is_interrupted(gen):
+                    return True
                 try:
                     proc = subprocess.Popen(
                         play_cmd,
@@ -567,23 +586,31 @@ class SpeechCoordinator:
                         env=pw_env if play_cmd[0] == 'pw-play' else None
                     )
                     with self.lock:
+                        if gen is not None and gen != self._gen:
+                            proc.terminate()
+                            return True
                         self.current_process = proc
                     proc.wait(timeout=10.0)
+                    if gen is not None and self._is_interrupted(gen):
+                        return True
                     if proc.returncode == 0:
                         return True
                 except FileNotFoundError:
                     continue
                 except Exception:
-                    pass
+                    if gen is not None and self._is_interrupted(gen):
+                        return True
             return False
 
-        # Priority 1: SVOX Pico TTS (pico2wave) — dramatically clearer, natural human-like offline voice!
+        # Priority 1: SVOX Pico TTS (pico2wave) — natural female offline voice!
         # Install on Pi with: sudo apt install libttspico-utils -y
         try:
             ret = subprocess.run(
                 ['pico2wave', '-l', 'en-US', '-w', wav_path, escaped_text],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0
             )
+            if gen is not None and self._is_interrupted(gen):
+                return
             if ret.returncode == 0 and os.path.exists(wav_path):
                 if _play_wav_file():
                     return
@@ -598,11 +625,18 @@ class SpeechCoordinator:
             except Exception:
                 pass
 
-        # Priority 2: espeak-ng / espeak tuned for maximum clarity (-ven-us+m3, -s140, -g 3, -p46, -a150)
+        if gen is not None and self._is_interrupted(gen):
+            return
+
+        # Priority 2: espeak-ng / espeak female fallback (-ven-us+f3, -s{spd}, -g 3, -p55, -a150)
         for engine in ['espeak-ng', 'espeak']:
+            if gen is not None and self._is_interrupted(gen):
+                return
             try:
-                gen_cmd = [engine, '-ven-us+m3', f'-s{spd}', '-g', '3', '-p46', '-a150', '-w', wav_path, escaped_text]
+                gen_cmd = [engine, '-ven-us+f3', f'-s{spd}', '-g', '3', '-p55', '-a150', '-w', wav_path, escaped_text]
                 ret = subprocess.run(gen_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0)
+                if gen is not None and self._is_interrupted(gen):
+                    return
                 if ret.returncode != 0 or not os.path.exists(wav_path):
                     continue
 
@@ -618,14 +652,20 @@ class SpeechCoordinator:
                 except Exception:
                     pass
 
-            # Step 3: Direct engine fallback
+            if gen is not None and self._is_interrupted(gen):
+                return
+
+            # Step 3: Direct engine fallback (female voice)
             try:
                 proc = subprocess.Popen(
-                    [engine, '-ven-us+m3', f'-s{spd}', '-g', '3', '-p46', '-a150', escaped_text],
+                    [engine, '-ven-us+f3', f'-s{spd}', '-g', '3', '-p55', '-a150', escaped_text],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
                 with self.lock:
+                    if gen is not None and gen != self._gen:
+                        proc.terminate()
+                        return
                     self.current_process = proc
                 proc.wait(timeout=10.0)
                 return
